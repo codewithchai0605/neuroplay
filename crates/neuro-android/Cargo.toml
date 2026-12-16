@@ -1,0 +1,15 @@
+[package]
+name = "neuro-android"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib","rlib"]
+
+[dependencies]
+jni.workspace = true
+
+neuro-vision = { path = "../neuro-vision" }
+neuro-ml = { path = "../neuro-ml" }
+neuro-simulator = { path = "../neuro-simulator" }
+neuro-core = { path = "../neuro-core" }

@@ -1,0 +1,5 @@
+{
+  "gravity": 1800, "bounce": -950, "enemy_bounce_velocity": -580,
+  "speed": 480, "hz": 120, "ticks": 6, "latency_ticks": 1,
+  "side_fatal": false, "stomp_points": 1, "enemy_frequency": 6
+}

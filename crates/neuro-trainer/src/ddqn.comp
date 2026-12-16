@@ -1,0 +1,47 @@
+#version 450
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Memory { float data[]; };
+layout(push_constant) uniform Params {int phase; int batch;float gamma;float rate;} pc;
+const int N=14467, O1=6016, O2=14272;
+const int inputBase=N*2;
+int activ(){return inputBase+pc.batch*95;}
+int grad(){return activ()+pc.batch*780;}
+int scratch(){return grad()+N;}
+shared float sums[64];
+void main(){
+ int idx=int(gl_GlobalInvocationID.x);
+ // Each sample stores three forward passes (online/current, online/next, target/next),
+ // two hidden layer deltas, the selected output delta, loss and padding.
+ int phase=pc.phase;
+ if(phase<3){
+ int size=phase==0?128:(phase==1?64:3);
+ int task=idx/size, j=idx%size, sampleId=task/3, pass=task%3;
+ if(sampleId>=pc.batch)return;
+ int x=inputBase+sampleId*95+(pass==0?0:46);
+ int a=activ()+sampleId*780+pass*195;
+ int start=phase==0?x:(phase==1?a:a+128);
+ int n=phase==0?46:(phase==1?128:64);
+ int off=(pass==2?N:0)+(phase==0?0:(phase==1?O1:O2))+j*(n+1);
+ float v=data[off+n];for(int i=0;i<n;i++)v+=data[off+i]*data[start+i];
+ data[a+(phase==0?0:(phase==1?128:192))+j]=phase==2?v:max(0.,v);
+ }else if(phase==3){
+ int s=idx/64,j=idx%64;if(s>=pc.batch)return;int a=activ()+s*780;int x=inputBase+s*95;int act=int(data[x+92]);
+ int k=0;for(int i=1;i<3;i++)if(data[a+387+i]>data[a+387+k])k=i;
+ float error=data[a+192+act]-data[x+93]-pc.gamma*data[x+94]*data[a+582+k];
+ float d=clamp(error,-1.,1.);if(j==0){data[a+777]=d;data[a+778]=abs(error)<1.?0.5*error*error:abs(error)-0.5;}
+ data[a+585+j]=data[a+128+j]>0.?d*data[O2+act*65+j]:0.;
+ }else if(phase==4){
+ int s=idx/128,j=idx%128;if(s>=pc.batch)return;int a=activ()+s*780;
+ float d=0.;if(data[a+j]>0.)for(int i=0;i<64;i++)d+=data[a+585+i]*data[O1+i*129+j];
+ data[a+649+j]=d;
+ }else if(phase==5){
+ if(idx>=N)return;
+ int layer=idx<O1?0:(idx<O2?1:2);int n=layer==0?46:(layer==1?128:64);
+ int offset=idx-(layer==0?0:(layer==1?O1:O2));int row=offset/(n+1),col=offset%(n+1);float g=0.;
+ for(int s=0;s<pc.batch;s++){int a=activ()+s*780,x=inputBase+s*95;
+ float d=layer==0?data[a+649+row]:(layer==1?data[a+585+row]:(row==int(data[x+92])?data[a+777]:0.));
+ float v=col==n?1.:(layer==0?data[x+col]:(layer==1?data[a+col]:data[a+128+col]));g+=d*v;}
+ data[grad()+idx]=g;
+ }else if(phase==6){float v=0.;for(int i=idx;i<N;i+=64){float g=data[grad()+i];v+=g*g;}sums[idx]=v;barrier();for(int n=32;n>0;n/=2){if(idx<n)sums[idx]+=sums[idx+n];barrier();}if(idx==0)data[scratch()]=pc.rate/max(float(pc.batch),sqrt(sums[0])/10.);
+ }else if(idx<N){data[idx]-=data[grad()+idx]*data[scratch()];}
+}

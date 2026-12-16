@@ -1,0 +1,8 @@
+[package]
+name = "neuro-simulator"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+neuro-core = { path = "../neuro-core" }
+serde.workspace = true

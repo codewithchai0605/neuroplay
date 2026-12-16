@@ -1,0 +1,7 @@
+{
+  "max_steps_per_second": 320,
+  "compute_duty_cycle": 0.60,
+  "checkpoint_interval_seconds": 300,
+  "session_minutes": 180,
+  "memory_budget_mb": 768
+}

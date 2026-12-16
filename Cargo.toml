@@ -1,0 +1,11 @@
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.dependencies]
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = { version = "=1.0.150", features = ["float_roundtrip"] }
+clap = { version = "=4.6.1", features = ["derive"] }
+sha2 = "=0.10.9"
+jni = "=0.21.1"
+tempfile = "=3.27.0"

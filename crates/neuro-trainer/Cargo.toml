@@ -1,0 +1,24 @@
+[package]
+name = "neuro-trainer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+neuro-core = { path = "../neuro-core" }
+neuro-simulator = { path = "../neuro-simulator" }
+neuro-ml = { path = "../neuro-ml" }
+neuro-physics = { path = "../neuro-physics" }
+neuro-vision = { path = "../neuro-vision" }
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+tempfile.workspace = true
+ash = { version = "=0.38.0", optional = true }
+
+[features]
+default = ["vulkan"]
+vulkan = ["dep:ash"]
+parallel = ["neuro-ml/parallel"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.191"

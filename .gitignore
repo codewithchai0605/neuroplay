@@ -1,0 +1,17 @@
+/target/
+/.local/
+/datasets/
+/models/
+/benchmarks/local/
+*.mp4
+*.mkv
+*.log
+*.apk
+/android/.gradle/
+/android/local.properties
+**/build/
+**/jniLibs/
+configs/*.local.json
+
+__pycache__/
+.ipynb_checkpoints/

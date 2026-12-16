@@ -1,0 +1,1 @@
+<resources><string name="service_purpose">Dispatch bounded touches in a selected offline practice app after explicit session consent. Reads the foreground package name to stop on app changes.</string></resources>
