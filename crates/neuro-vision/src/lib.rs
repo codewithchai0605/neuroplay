@@ -258,23 +258,22 @@ impl Segmenter {
             let px = (i % nx) * 4;
             let py = (i / nx) * 4;
             let k = (y + py) * f.row + (x + px) * f.pixel;
-            *label = if (py < h / 8 && px < w / 3) || (py < h / 3 && px > w * 4 / 5) {
+            let p = &f.bytes[k..k + 3];
+            // The HUD masks filter obstacles. A visible yellow-green player can
+            // overlap those regions, especially at the right-hand wall.
+            *label = if p[1] >= p[0] && self.colors[0].matches(p) {
+                1
+            } else if (py < h / 8 && px < w / 3) || (py < h / 3 && px > w * 4 / 5) {
                 0
+            } else if self.colors[1].matches(p) {
+                2
+            } else if self.colors[2].matches(p) {
+                3
+            // Keep a red eye/stripe connected to the enemy silhouette.
+            } else if self.colors[3].matches(p) || (p[0] > 80 && p[1] < 85 && p[2] < 100) {
+                4
             } else {
-                let p = &f.bytes[k..k + 3];
-                if p[1] >= p[0] && self.colors[0].matches(p) {
-                    1
-                } else if self.colors[1].matches(p) {
-                    2
-                } else if self.colors[2].matches(p) {
-                    3
-                }
-                // Keep a red eye/stripe connected to the enemy silhouette.
-                else if self.colors[3].matches(p) || (p[0] > 80 && p[1] < 85 && p[2] < 100) {
-                    4
-                } else {
-                    0
-                }
+                0
             }
         }
         for i in 0..self.labels.len() {
@@ -313,8 +312,16 @@ impl Segmenter {
             }
             let rect = [left * 4, top * 4, bw.min(w - left * 4), bh.min(h - top * 4)];
             let tile = bw >= w / 18 && bw < w / 2 && bw >= bh * 2 && bh <= w / 17;
+            let at_wall = left == 0 || right + 1 == nx;
+            let clipped_player = at_wall && bw >= w / 45 && bh >= w / 22 && area * 32 >= bw * bh;
             let kind = match color {
-                1 if bw >= w / 24 && bw < w / 6 && bh >= w / 32 && bh < w / 6 => Kind::Player,
+                1 if (bw >= w / 24 || clipped_player)
+                    && bw < w / 6
+                    && bh >= w / 32
+                    && bh < w / 6 =>
+                {
+                    Kind::Player
+                }
                 2 if tile => blue_tile(&f, rect),
                 // Orange status banners are taller than gold tiles.
                 3 if tile && bw >= w / 10 => Kind::GoldPlatform,
@@ -456,6 +463,42 @@ fn detached_foot_and_coin_do_not_become_players() {
         .map(|b| b.rect)
         .collect();
     assert_eq!(players, [[96, 156, 64, 68]]);
+}
+
+#[test]
+fn sees_players_in_hud_regions_and_narrow_players_at_both_walls() {
+    let (w, h) = (720, 1363);
+    let mut rgb = vec![245; w * h * 3];
+    for [x, y, bw, bh] in [
+        [0, 90, 24, 48],
+        [696, 320, 24, 48],
+        [645, 390, 52, 48],
+        [90, 500, 24, 48],
+    ] {
+        for row in y..y + bh {
+            for col in x..x + bw {
+                let i = (row * w + col) * 3;
+                rgb[i..i + 3].copy_from_slice(&[204, 215, 26]);
+            }
+        }
+    }
+    let mut segmenter = Segmenter::default();
+    let boxes = segmenter
+        .process(Frame {
+            bytes: &rgb,
+            width: w,
+            height: h,
+            row: w * 3,
+            pixel: 3,
+            crop: [0, 0, w, h],
+        })
+        .unwrap();
+    let players: Vec<_> = boxes
+        .iter()
+        .filter(|b| b.kind == Kind::Player)
+        .map(|b| b.rect[0])
+        .collect();
+    assert_eq!(players, [0, 696, 645]);
 }
 
 #[derive(Clone, Debug)]

@@ -16,9 +16,13 @@ internal class PlayerAssociation {
             // Use sprite centers so an animation changing its height adds less apparent motion.
             val maxX = w * (0.025 + 1.55 * dt).coerceAtMost(0.30)
             val maxY = h * (0.025 + 2.8 * dt).coerceAtMost(0.48)
+            fun atWall(box: List<Int>) = box[1] <= 4 || box[1] + box[3] >= w - 4
             candidates.filter { b ->
                 val areaRatio = (b[3].toDouble() * b[4]) / (prior[3].toDouble() * prior[4])
-                areaRatio in 0.4..2.5 &&
+                val plausibleArea = areaRatio in 0.4..2.5 ||
+                    (atWall(b) && areaRatio in 0.25..0.4) ||
+                    (atWall(prior) && areaRatio in 2.5..4.0)
+                plausibleArea &&
                     abs((b[1]-prior[1]) + (b[3]-prior[3])*0.5) <= maxX &&
                     abs((b[2]-prior[2]) + (b[4]-prior[4])*0.5) <= maxY
             }.singleOrNull()

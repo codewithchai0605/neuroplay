@@ -23,6 +23,20 @@ class TrackingTest {
         assertEquals(player,track.select(listOf(player,distractor),150_000_000,720,1363))
         assertNull(track.select(listOf(player,listOf(1,125,510,64,72)),200_000_000,720,1363))
     }
+
+    @Test fun acceptsClippingAndRestoredWidthAtEitherWall() {
+        for ((full, clipped) in listOf(
+            listOf(1, 20, 500, 64, 72) to listOf(1, 0, 506, 20, 72),
+            listOf(1, 636, 500, 64, 72) to listOf(1, 700, 506, 20, 72)
+        )) {
+            val track = PlayerAssociation()
+            assertEquals(full, track.select(listOf(full), 0, 720, 1363))
+            assertNull(track.select(listOf(clipped.toMutableList().apply { this[1] = full[1] }),
+                50_000_000, 720, 1363))
+            assertEquals(clipped, track.select(listOf(clipped), 50_000_000, 720, 1363))
+            assertEquals(full, track.select(listOf(full), 100_000_000, 720, 1363))
+        }
+    }
     @Test fun briefDropoutRequiresTwoConsecutiveConfirmedPairs() {
         val gate=TrackingRecovery()
         gate.miss(1000,"missing player")

@@ -54,6 +54,9 @@ enum Cmd {
         checkpoint: PathBuf,
     },
     Train {
+        /// Include wider horizontal gaps and enemies near approach lanes.
+        #[arg(long)]
+        challenge: bool,
         /// Opt in to procedurally varied platforms and pickups.
         #[arg(long)]
         varied: bool,
@@ -95,6 +98,9 @@ enum Cmd {
         dir: PathBuf,
     },
     Evaluate {
+        /// Use the trained course or override its challenge switch for comparison.
+        #[arg(long, value_enum, default_value_t = EvaluationCourse::Training)]
+        course: EvaluationCourse,
         #[arg(long, default_value = "models/latest.json")]
         checkpoint: PathBuf,
         #[arg(long, default_value_t = 100)]
@@ -135,6 +141,38 @@ struct Settings {
     guided_warmup: bool,
     #[serde(default)]
     landing_demonstrations: bool,
+    // Everything below is opt-in. Absent or zero reproduces the original learner.
+    /// Adam instead of plain SGD. CPU backend only.
+    #[serde(default)]
+    adam: bool,
+    /// Learning rate. Zero keeps the original 0.001.
+    #[serde(default)]
+    learning_rate: f32,
+    /// Polyak target coefficient. Zero keeps the hard copy every 100 updates.
+    #[serde(default)]
+    target_tau: f32,
+    /// Label every visited state with the lookahead controller's action (DAgger).
+    #[serde(default)]
+    expert_labels: bool,
+    /// Weight of the large-margin loss on labelled states during Q-learning (DQfD).
+    #[serde(default)]
+    expert_weight: f32,
+    /// Probability of executing the expert action right after warmup. Decays linearly to
+    /// zero over `expert_mix_steps`.
+    #[serde(default)]
+    expert_mix: f32,
+    #[serde(default)]
+    expert_mix_steps: u64,
+    /// Starting epsilon after warmup. Zero keeps the original 0.25.
+    #[serde(default)]
+    epsilon_start: f32,
+    /// Train through the same landing assist the phone runs: the environment executes
+    /// `guide(observation, proposal)` and the replay stores the network's proposal.
+    #[serde(default)]
+    shielded: bool,
+    /// Multi-step return length. Zero or one keeps the one-step target.
+    #[serde(default)]
+    n_step: u32,
     backend: String,
     batch_size: usize,
     replay_capacity: usize,
@@ -156,8 +194,14 @@ struct ResourceLimits {
     memory_budget_mb: u64,
 }
 impl Settings {
+    fn extended(&self) -> bool {
+        self.adam || self.target_tau > 0. || self.expert_weight > 0. || self.n_step > 1
+    }
     fn gentle() -> Self {
         serde_json::from_str(include_str!("../../../configs/gentle.json")).unwrap()
+    }
+    fn improved() -> Self {
+        serde_json::from_str(include_str!("../../../configs/improved.json")).unwrap()
     }
     fn check(&self) -> Result<()> {
         if self.version != 1
@@ -172,6 +216,15 @@ impl Settings {
             || self.session_minutes == 0
             || self.memory_budget_mb == 0
             || self.checkpoint_interval_seconds == 0
+            || !(0.0..=0.1).contains(&self.learning_rate)
+            || !(0.0..=1.).contains(&self.target_tau)
+            || !(0.0..=100.).contains(&self.expert_weight)
+            || !(0.0..=1.).contains(&self.expert_mix)
+            || !(0.0..=1.).contains(&self.epsilon_start)
+            || (self.expert_weight > 0. || self.expert_mix > 0.) && !self.expert_labels
+            || self.expert_mix > 0. && self.expert_mix_steps == 0
+            || self.n_step > 16
+            || self.extended() && self.backend == "vulkan"
         {
             return Err(
                 "invalid configuration or unavailable backend (backends: auto, cpu, vulkan)".into(),
@@ -203,14 +256,22 @@ impl State {
         let mut rng = Seed(seed);
         let profile = Profile::recording();
         let env = Env::new(&profile, Physics::default(), rng.draw());
+        let mut net = Learner::new(&mut rng);
+        if cfg.learning_rate > 0. {
+            net.rate = cfg.learning_rate;
+        }
+        net.tau = cfg.target_tau;
+        net.expert_weight = cfg.expert_weight;
+        net.adam = cfg.adam.then(Default::default);
+        net.nstep = cfg.n_step as usize;
         Self {
-            progress: Progress::new(seed),
+            progress: Progress::new(seed, net.extended()),
             batch: Default::default(),
             reward_totals: [0.; 4],
             schema: 1,
             cfg,
             profile,
-            net: Learner::new(&mut rng),
+            net,
             rng,
             env,
             replay: vec![],
@@ -221,27 +282,54 @@ impl State {
     fn epsilon(&self) -> f32 {
         if self.cfg.guided_warmup {
             let since_warmup = self.steps.saturating_sub(self.cfg.warmup_steps);
-            (0.25 - since_warmup as f32 / 100_000.).max(0.05)
+            let start = if self.cfg.epsilon_start > 0. {
+                self.cfg.epsilon_start
+            } else {
+                0.25
+            };
+            (start - since_warmup as f32 / 100_000.).max(0.05)
         } else {
             (1. - self.steps as f32 / 100_000.).max(0.05)
         }
+    }
+    /// Probability of executing the expert action instead of the network's.
+    fn expert_mix(&self) -> f32 {
+        if !self.cfg.expert_labels || self.cfg.expert_mix_steps == 0 {
+            return 0.;
+        }
+        let since = self.steps.saturating_sub(self.cfg.warmup_steps) as f32;
+        (self.cfg.expert_mix * (1. - since / self.cfg.expert_mix_steps as f32)).max(0.)
     }
     fn advance(&mut self, gpu: Option<&mut gpu::Gpu>) -> Result<Option<f32>> {
         let x = self.env.observe(self.cfg.landing_demonstrations);
         let teaching = self.cfg.guided_warmup && self.steps < self.cfg.warmup_steps;
         let epsilon = self.epsilon();
-        let action = if teaching {
+        let teacher = || {
             if self.cfg.landing_demonstrations {
                 self.env.guide(&x, Action::Neutral)
             } else {
                 self.env.baseline()
             }
+        };
+        let expert = self.cfg.expert_labels.then(teacher);
+        let mix = self.expert_mix();
+        let action = if let (true, Some(e)) = (teaching, expert) {
+            e
+        } else if teaching {
+            teacher()
+        } else if let (Some(e), true) = (expert, mix > 0. && self.rng.unit() < mix) {
+            e
         } else if self.rng.unit() < epsilon {
             Action::ALL[(self.rng.draw() % 3) as usize]
         } else {
             self.net.online.action(&x)
         };
-        let reward = self.env.step(action);
+        let executed = if self.cfg.shielded && !teaching {
+            self.env.guide(&x, action)
+        } else {
+            action
+        };
+        let reward = self.env.step(executed);
         for (sum, v) in self.reward_totals.iter_mut().zip([
             reward.progress,
             reward.landing,
@@ -268,6 +356,7 @@ impl State {
                 reward: reward.total(),
                 terminal: self.env.done,
                 truncated,
+                expert,
             });
         } else {
             let slot = &mut self.replay[(self.steps % self.cfg.replay_capacity as u64) as usize];
@@ -277,16 +366,18 @@ impl State {
             slot.reward = reward.total();
             slot.terminal = self.env.done;
             slot.truncated = truncated;
+            slot.expert = expert;
         }
         self.steps += 1;
         if self.env.done || truncated {
             self.progress.episodes += 1;
             self.progress.completed_return += std::mem::take(&mut self.progress.episode_return);
-            self.env = Env::with_course(
+            self.env = Env::with_challenge(
                 &self.profile,
                 self.env.physics.clone(),
                 self.rng.draw(),
                 self.env.course.is_some(),
+                self.env.challenge(),
             )
         }
         if teaching {
@@ -310,12 +401,15 @@ impl State {
                 Some(g) => match *g {},
                 #[cfg(feature = "vulkan")]
                 Some(g) => g.optimize(&mut self.net, &self.replay, &mut self.rng)?,
-                None => self.net.optimize_batch(
-                    &self.replay,
-                    self.cfg.batch_size,
-                    &mut self.rng,
-                    &mut self.batch,
-                ),
+                None => {
+                    self.batch.head = (self.steps % self.cfg.replay_capacity as u64) as usize;
+                    self.net.optimize_batch(
+                        &self.replay,
+                        self.cfg.batch_size,
+                        &mut self.rng,
+                        &mut self.batch,
+                    )
+                }
             }));
         }
         Ok(None)
@@ -325,9 +419,12 @@ fn load(path: &Path) -> Result<State> {
     let s: State = serde_json::from_reader(BufReader::new(fs::File::open(path)?))?;
     s.cfg.check()?;
     if s.schema != 1
-        || !s.progress.compatible()
-        || !s.net.rate.is_finite()
-        || !(0.0..=1.0).contains(&s.net.gamma)
+        || !s.progress.compatible(s.net.extended())
+        || !s.net.optimizer_valid()
+        || s.cfg.adam != s.net.adam.is_some()
+        || s.cfg.n_step as usize != s.net.nstep
+        || s.cfg.target_tau != s.net.tau
+        || s.cfg.expert_weight != s.net.expert_weight
         || !s.profile.valid()
         || !s.env.physics.valid()
         || s.env.platforms.is_empty()
@@ -365,6 +462,12 @@ enum Controller {
     Assisted,
     Baseline,
 }
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum EvaluationCourse {
+    Training,
+    Standard,
+    Challenge,
+}
 #[derive(Default, Serialize)]
 struct Evaluation {
     mean_return: f32,
@@ -378,31 +481,41 @@ struct Evaluation {
     enemy_deaths: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     survived_300_decisions: Option<u32>,
+    /// Network controller only: share of decisions that match the lookahead controller
+    /// on the states the network itself visits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agreement_with_baseline: Option<f32>,
 }
-fn evaluation(
-    s: &State,
-    controller: Controller,
-    first_seed: u64,
-    episodes: u32,
-    decisions: u32,
-    visible_only: bool,
-) -> Evaluation {
+fn evaluation(s: &State, controller: Controller, options: EvalOptions) -> Evaluation {
+    let EvalOptions {
+        first_seed,
+        episodes,
+        decisions,
+        visible_only,
+        challenge,
+    } = options;
     let mut result = Evaluation::default();
     let mut actions = 0u64;
+    let mut agreed = 0u64;
     for offset in 0..episodes {
         let seed = first_seed.wrapping_add(offset as u64);
-        let mut env = Env::with_course(
+        let mut env = Env::with_challenge(
             &s.profile,
             s.env.physics.clone(),
             seed,
             s.env.course.is_some(),
+            challenge,
         );
         let start_y = env.player.y;
         let mut highest = start_y;
         for _ in 0..decisions {
             let action = match controller {
                 Controller::Baseline => env.baseline(),
-                Controller::Network => s.net.online.action(&env.observe(visible_only)),
+                Controller::Network => {
+                    let action = s.net.online.action(&env.observe(visible_only));
+                    agreed += u64::from(action == env.baseline());
+                    action
+                }
                 Controller::Assisted => {
                     let observation = env.observe(visible_only);
                     env.guide(&observation, s.net.online.action(&observation))
@@ -437,7 +550,17 @@ fn evaluation(
     result.mean_decisions = actions as f32 / episodes as f32;
     result.mean_stomp_points /= episodes as f32;
     result.survived_300_decisions = (decisions == 300).then_some(result.survived_to_limit);
+    result.agreement_with_baseline =
+        matches!(controller, Controller::Network).then(|| agreed as f32 / actions.max(1) as f32);
     result
+}
+#[derive(Clone, Copy)]
+struct EvalOptions {
+    first_seed: u64,
+    episodes: u32,
+    decisions: u32,
+    visible_only: bool,
+    challenge: bool,
 }
 static STOP: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
@@ -533,7 +656,17 @@ fn practice_rank(s: &State) -> (u32, f32, f32) {
         } else {
             Controller::Network
         };
-    let e = evaluation(s, controller, 5000, 32, 1200, true);
+    let e = evaluation(
+        s,
+        controller,
+        EvalOptions {
+            first_seed: 5000,
+            episodes: 32,
+            decisions: 1200,
+            visible_only: true,
+            challenge: s.env.challenge(),
+        },
+    );
     (
         e.survived_to_limit,
         e.mean_upward_viewports,
@@ -591,7 +724,9 @@ fn session(
     options.apply(&mut s)?;
     s.cfg.check()?;
     os::setup();
+    // Adam, Polyak targets and the margin loss exist only in the CPU learner.
     let mut gpu = match s.cfg.backend.as_str() {
+        _ if s.net.extended() => None,
         #[cfg(feature = "vulkan")]
         "auto" => benchmark(&s.cfg, &dir)?,
         #[cfg(not(feature = "vulkan"))]
@@ -692,7 +827,7 @@ fn session(
     if select_practice {
         consider_practice(&s, &practice_path, &mut best_rank)?;
     }
-    let report = serde_json::json!({"reward_totals_progress_landing_stomp_failure":s.reward_totals,"backend":backend,"updates_total":s.net.updates,"steps":s.steps-initial,"seconds":elapsed,"steps_per_second":(s.steps-initial) as f64/elapsed,"peak_sampled_rss_mb":peak as f64/1048576.,"cpu_percent_one_core":pct,"last_huber":loss,"evaluation":eval,"temperature_c":null});
+    let report = serde_json::json!({"reward_totals_progress_landing_stomp_failure":s.reward_totals,"backend":backend,"updates_total":s.net.updates,"steps":s.steps-initial,"seconds":elapsed,"steps_per_second":(s.steps-initial) as f64/elapsed,"peak_sampled_rss_mb":peak as f64/1048576.,"cpu_percent_one_core":pct,"last_loss":loss,"last_huber":if s.cfg.expert_weight > 0. {None} else {loss},"evaluation":eval,"temperature_c":null});
     println!("{report}");
     fs::write(dir.join("session.json"), report.to_string())?;
     Ok(())
@@ -714,6 +849,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Train {
+            challenge,
             varied,
             options,
             profile,
@@ -728,6 +864,7 @@ fn main() -> Result<()> {
             let mut c = Settings::gentle();
             match preset.as_str() {
                 "gentle" => (),
+                "improved" => c = Settings::improved(),
                 "balanced" => {
                     c.compute_duty_cycle = 0.4;
                     c.max_steps_per_second = 150
@@ -758,12 +895,13 @@ fn main() -> Result<()> {
                 state.env = Env::new(&p, ph, state.rng.draw());
                 state.profile = p
             }
-            if varied {
-                state.env = Env::with_course(
+            if varied || challenge {
+                state.env = Env::with_challenge(
                     &state.profile,
                     state.env.physics.clone(),
                     state.rng.draw(),
-                    true,
+                    varied,
+                    challenge,
                 );
             }
             session(dir, Some(state), steps, None, None, options)
@@ -788,6 +926,7 @@ fn main() -> Result<()> {
             )
         }
         Cmd::Evaluate {
+            course,
             checkpoint,
             first_seed,
             episodes,
@@ -795,13 +934,26 @@ fn main() -> Result<()> {
             visible_only,
         } => {
             let s = load(&checkpoint)?;
+            let challenge = match course {
+                EvaluationCourse::Training => s.env.challenge(),
+                EvaluationCourse::Standard => false,
+                EvaluationCourse::Challenge => true,
+            };
+            let options = EvalOptions {
+                first_seed,
+                episodes,
+                decisions,
+                visible_only,
+                challenge,
+            };
             let report = serde_json::json!({
                 "first_seed": first_seed, "episodes": episodes,
                 "decision_limit":decisions,
                 "visible_only":visible_only,
-                "network": evaluation(&s, Controller::Network, first_seed, episodes,decisions,visible_only),
-                "assisted": evaluation(&s, Controller::Assisted, first_seed, episodes,decisions,visible_only),
-                "baseline": evaluation(&s, Controller::Baseline, first_seed, episodes,decisions,false)
+                "challenge":challenge,
+                "network": evaluation(&s, Controller::Network, options),
+                "assisted": evaluation(&s, Controller::Assisted, options),
+                "baseline": evaluation(&s, Controller::Baseline, EvalOptions { visible_only: false, ..options })
             });
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
@@ -1063,6 +1215,47 @@ mod tests {
             serde_json::to_vec(&s).unwrap(),
             serde_json::to_vec(&loaded).unwrap()
         );
+    }
+
+    #[test]
+    fn extended_learner_resumes_identically_and_stays_off_vulkan() {
+        let mut cfg: Settings =
+            serde_json::from_str(include_str!("../../../configs/improved.json")).unwrap();
+        cfg.batch_size = 4;
+        cfg.warmup_steps = 16;
+        cfg.n_step = 3;
+        cfg.expert_labels = true;
+        cfg.expert_weight = 1.;
+        cfg.expert_mix = 0.5;
+        cfg.expert_mix_steps = 40;
+        cfg.shielded = true;
+        cfg.check().unwrap();
+        let mut s = State::new(cfg.clone(), 9);
+        assert!(s.net.extended() && s.net.adam.is_some());
+        for _ in 0..40 {
+            s.advance(None).unwrap();
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("latest.json");
+        save(&s, &file).unwrap();
+        let mut loaded = load(&file).unwrap();
+        for _ in 0..30 {
+            s.advance(None).unwrap();
+            loaded.advance(None).unwrap();
+        }
+        // Adam moments, labels and targets all survive the round trip.
+        assert_eq!(
+            serde_json::to_vec(&s).unwrap(),
+            serde_json::to_vec(&loaded).unwrap()
+        );
+        assert!(s.net.adam.as_ref().is_some_and(|a| a.steps() > 0));
+        assert!(s.replay.iter().all(|t| t.expert.is_some()));
+        cfg.backend = "vulkan".into();
+        assert!(cfg.check().is_err());
+        cfg.backend = "cpu".into();
+        cfg.expert_weight = 0.;
+        cfg.expert_labels = false;
+        assert!(cfg.check().is_err(), "expert_mix needs expert_labels");
     }
 
     #[test]

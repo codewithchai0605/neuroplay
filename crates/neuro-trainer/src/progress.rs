@@ -4,6 +4,15 @@ use serde_json::json;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ALGORITHM: &str = "neuroplay-double-dqn-sgd-v1";
+const EXTENDED_ALGORITHM: &str = "neuroplay-double-dqn-extended-v1";
+
+fn algorithm(extended: bool) -> &'static str {
+    if extended {
+        EXTENDED_ALGORITHM
+    } else {
+        ALGORITHM
+    }
+}
 
 #[derive(Default, clap::Args)]
 pub(super) struct Options {
@@ -56,10 +65,10 @@ fn is_zero(x: &f64) -> bool {
     *x == 0.
 }
 impl Progress {
-    pub fn new(seed: u64) -> Self {
+    pub fn new(seed: u64, extended: bool) -> Self {
         Self {
             identity: Some(Identity {
-                algorithm: ALGORITHM.into(),
+                algorithm: algorithm(extended).into(),
                 dimensions: neuro_ml::DIMS,
                 observation_schema: neuro_core::SCHEMA,
                 seed,
@@ -69,25 +78,38 @@ impl Progress {
             ..Default::default()
         }
     }
-    pub fn compatible(&self) -> bool {
+    pub fn compatible(&self, extended: bool) -> bool {
         self.identity.as_ref().is_none_or(|id| {
-            id.algorithm == ALGORITHM
+            (id.algorithm == algorithm(extended) || id.algorithm == ALGORITHM && extended)
                 && id.dimensions == neuro_ml::DIMS
                 && id.observation_schema == neuro_core::SCHEMA
         }) && self.seconds >= 0.
     }
 }
 pub(super) fn describe(s: &State) -> serde_json::Value {
-    let mut expected = Settings::gentle();
-    expected.backend = "cpu".into();
-    expected.checkpoint_interval_seconds = s.cfg.checkpoint_interval_seconds;
-    let mut info = json!({"gentle_cpu":s.cfg == expected && s.net.rate == 0.001 && s.net.gamma == 0.99,
+    let matches = |mut expected: Settings| {
+        expected.backend = "cpu".into();
+        expected.checkpoint_interval_seconds = s.cfg.checkpoint_interval_seconds;
+        let rate = if expected.learning_rate == 0. {
+            0.001
+        } else {
+            expected.learning_rate
+        };
+        s.cfg == expected && s.net.rate == rate && s.net.gamma == 0.99
+    };
+    let mut info = json!({"gentle_cpu":matches(Settings::gentle()),
         "schema":s.schema, "steps":s.steps,"updates":s.net.updates,
         "progress":s.progress, "config":s.cfg, "best":s.best,
         "recording_defaults":s.profile == Profile::recording() && s.env.physics == Physics::default(),
         "rate":s.net.rate, "gamma":s.net.gamma});
     if s.env.course.is_some() {
         info["varied"] = true.into();
+    }
+    if matches(Settings::improved()) {
+        info["improved_cpu"] = true.into();
+    }
+    if s.env.challenge() {
+        info["challenge"] = true.into();
     }
     info
 }
@@ -108,11 +130,16 @@ impl Options {
             id.run_id.clone_from(run);
         }
         if let Some(revision) = &self.git_revision {
-            s.progress
-                .identity
-                .as_mut()
-                .ok_or("missing identity")?
-                .git_revision = Some(revision.clone());
+            let identity = s.progress.identity.as_mut().ok_or("missing identity")?;
+            if s.steps > 0
+                && identity
+                    .git_revision
+                    .as_ref()
+                    .is_some_and(|saved| saved != revision)
+            {
+                return Err("wrong Git revision".into());
+            }
+            identity.git_revision = Some(revision.clone());
         }
         if self.workers.is_some() && s.cfg.backend != "cpu" && cfg!(feature = "vulkan") {
             return Err("choose --backend cpu for CPU workers".into());
@@ -176,17 +203,20 @@ impl<'a> Log<'a> {
         evaluate: bool,
     ) -> Result<Option<f32>> {
         let checkpoint = status != "progress";
-        let score = evaluate.then(|| {
+        let evaluation = evaluate.then(|| {
             evaluation(
                 s,
                 Controller::Network,
-                100,
-                3,
-                300,
-                s.cfg.landing_demonstrations,
+                EvalOptions {
+                    first_seed: 100,
+                    episodes: if s.env.challenge() { 16 } else { 3 },
+                    decisions: 300,
+                    visible_only: s.cfg.landing_demonstrations,
+                    challenge: s.env.challenge(),
+                },
             )
-            .mean_return
         });
+        let score = evaluation.as_ref().map(|e| e.mean_return);
         if loss.is_some_and(|x| !x.is_finite()) || score.is_some_and(|x| !x.is_finite()) {
             return Err("non-finite training metric".into());
         }
@@ -199,8 +229,8 @@ impl<'a> Log<'a> {
         let mut save_seconds = None;
         if checkpoint {
             let begin = Instant::now();
-            if !s.net.online.valid() || !s.net.target.valid() {
-                return Err("invalid network".into());
+            if !s.net.online.valid() || !s.net.target.valid() || !s.net.optimizer_valid() {
+                return Err("invalid learner state".into());
             }
             if improved {
                 s.best = score;
@@ -225,9 +255,11 @@ impl<'a> Log<'a> {
             "elapsed_seconds":elapsed,"cumulative_seconds":p.seconds,
             "steps_per_second":(s.steps-self.initial_steps) as f64/elapsed,
             "episodes":p.episodes,"mean_episode_return":(p.episodes>0).then(||p.completed_return/p.episodes as f64),
-            "evaluation":score,"loss":loss,"epsilon":(!(s.cfg.guided_warmup && s.steps<s.cfg.warmup_steps)).then(||s.epsilon()),
+            "evaluation":score,"evaluation_details":evaluation,"loss":loss,
+            "epsilon":(!(s.cfg.guided_warmup && s.steps<s.cfg.warmup_steps)).then(||s.epsilon()),
+            "expert_mix":(s.cfg.expert_mix > 0. && s.steps >= s.cfg.warmup_steps).then(||s.expert_mix()),
             "reward_totals_progress_landing_stomp_failure":s.reward_totals,
-            "bonus_return":p.bonus,"varied":s.env.course.is_some(),
+            "bonus_return":p.bonus,"varied":s.env.course.is_some(),"challenge":s.env.challenge(),
             "cpu_percent_one_core":100.*(cpu-self.initial_cpu)/elapsed,
             "peak_sampled_rss_mb":peak.max(rss) as f64/1048576.,
             "checkpoint":status, "save_seconds":save_seconds,"snapshot":snapshot,

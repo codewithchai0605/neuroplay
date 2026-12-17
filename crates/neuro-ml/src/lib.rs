@@ -75,6 +75,31 @@ impl Net {
             *w -= scale * g;
         }
     }
+    fn apply_adam(&mut self, grad: &[f32], batch: usize, rate: f32, state: &mut Adam) {
+        if state.m.len() != PARAMETERS {
+            state.m = vec![0.; PARAMETERS];
+            state.v = vec![0.; PARAMETERS];
+        }
+        // Same global-norm clip as SGD: the mean gradient never exceeds norm 10.
+        let norm = grad.iter().map(|g| g * g).sum::<f32>().sqrt();
+        let scale = 1. / (batch as f32).max(norm / 10.);
+        state.t += 1;
+        let (b1, b2) = (0.9f32, 0.999f32);
+        let c1 = 1. - b1.powf(state.t as f32);
+        let c2 = 1. - b2.powf(state.t as f32);
+        for (((w, g), m), v) in self
+            .weights
+            .iter_mut()
+            .zip(grad)
+            .zip(&mut state.m)
+            .zip(&mut state.v)
+        {
+            let g = g * scale;
+            *m = b1 * *m + (1. - b1) * g;
+            *v = b2 * *v + (1. - b2) * g * g;
+            *w -= rate * (*m / c1) / ((*v / c2).sqrt() + 1e-8);
+        }
+    }
     /// Large-margin imitation from the simulator controller's warmup transitions.
     pub fn imitate(&mut self, demonstrations: &[Transition], batch: usize, seed: &mut Seed) {
         let mut grad = vec![0.; PARAMETERS];
@@ -122,7 +147,25 @@ pub struct Transition {
     pub reward: f32,
     pub terminal: bool,
     pub truncated: bool,
+    /// Controller action for this state. Absent in older checkpoints.
+    #[serde(default)]
+    pub expert: Option<Action>,
 }
+/// Adam moments and update counter stored beside the network weights.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Adam {
+    m: Vec<f32>,
+    v: Vec<f32>,
+    t: u64,
+}
+impl Adam {
+    /// Number of optimizer steps taken.
+    pub fn steps(&self) -> u64 {
+        self.t
+    }
+}
+/// Large-margin imitation margin, in Q units.
+const MARGIN: f32 = 0.25;
 #[derive(Serialize, Deserialize)]
 pub struct Learner {
     pub online: Net,
@@ -130,11 +173,24 @@ pub struct Learner {
     pub updates: u64,
     pub rate: f32,
     pub gamma: f32,
+    /// Polyak coefficient. Zero keeps the legacy hard copy every 100 updates.
+    #[serde(default)]
+    pub tau: f32,
+    /// Weight of the large-margin loss on transitions that carry an expert label.
+    #[serde(default)]
+    pub expert_weight: f32,
+    /// Multi-step return length. Zero or one keeps the legacy one-step target.
+    #[serde(default)]
+    pub nstep: usize,
+    /// Present when the Adam optimizer is selected. Absent means plain SGD.
+    #[serde(default)]
+    pub adam: Option<Adam>,
 }
 struct Sample {
     index: usize,
     a: [f32; 128],
     b: [f32; 64],
+    q: [f32; 3],
     error: f32,
 }
 impl Default for Sample {
@@ -143,6 +199,7 @@ impl Default for Sample {
             index: 0,
             a: [0.; 128],
             b: [0.; 64],
+            q: [0.; 3],
             error: 0.,
         }
     }
@@ -150,6 +207,9 @@ impl Default for Sample {
 /// Transient CPU workspace. It contains no optimizer history.
 #[derive(Default)]
 pub struct Batch {
+    /// Index of the replay slot written next (`steps % capacity`). Only multi-step
+    /// returns read it, to stop at the newest transition of the chronological ring.
+    pub head: usize,
     gradient: Vec<f32>,
     samples: Vec<Sample>,
     #[cfg(feature = "parallel")]
@@ -189,7 +249,53 @@ impl Learner {
             updates: 0,
             rate: 0.001,
             gamma: 0.99,
+            tau: 0.,
+            expert_weight: 0.,
+            nstep: 0,
+            adam: None,
         }
+    }
+    /// True when any option beyond the legacy SGD/hard-target learner is selected.
+    /// The Vulkan backend implements only the legacy learner.
+    pub fn extended(&self) -> bool {
+        self.adam.is_some() || self.tau > 0. || self.expert_weight > 0. || self.nstep > 1
+    }
+    pub fn optimizer_valid(&self) -> bool {
+        self.rate.is_finite()
+            && (0. ..=1.).contains(&self.gamma)
+            && self.adam.as_ref().is_none_or(|state| {
+                state.t == self.updates
+                    && if state.t == 0 {
+                        state.m.is_empty() && state.v.is_empty()
+                    } else {
+                        state.m.len() == PARAMETERS
+                            && state.v.len() == PARAMETERS
+                            && state.m.iter().all(|m| m.is_finite())
+                            && state.v.iter().all(|v| v.is_finite() && *v >= 0.)
+                    }
+            })
+    }
+    /// Discounted return over up to `nstep` consecutive transitions of the ring buffer.
+    /// Returns (return, index of the last transition used, discount for the bootstrap,
+    /// whether the sequence ended in a terminal state).
+    fn n_step(&self, replay: &[Transition], first: usize, head: usize) -> (f32, usize, f32, bool) {
+        let n = replay.len();
+        let (mut ret, mut discount, mut j) = (0., 1., first);
+        for k in 1..=self.nstep.max(1) {
+            let t = &replay[j];
+            ret += discount * t.reward;
+            discount *= self.gamma;
+            let next = (j + 1) % n;
+            if t.terminal {
+                return (ret, j, discount, true);
+            }
+            // An episode boundary or the newest transition: nothing further is chained.
+            if t.truncated || k == self.nstep.max(1) || next == head % n {
+                return (ret, j, discount, false);
+            }
+            j = next;
+        }
+        unreachable!()
     }
     pub fn optimize(&mut self, replay: &[Transition], batch: usize, seed: &mut Seed) -> f32 {
         self.optimize_batch(replay, batch, seed, &mut Batch::default())
@@ -208,17 +314,28 @@ impl Learner {
         for sample in &mut scratch.samples {
             sample.index = (seed.draw() % replay.len() as u64) as usize;
         }
+        let head = scratch.head;
         let forward = |sample: &mut Sample| {
             let t = &replay[sample.index];
-            let next: &[f32; 46] = t.next.as_slice().try_into().expect("schema");
-            let y = t.reward
-                + if t.terminal {
+            let y = if self.nstep > 1 {
+                let (ret, last, discount, terminal) = self.n_step(replay, sample.index, head);
+                let next: &[f32; 46] = replay[last].next.as_slice().try_into().expect("schema");
+                ret + if terminal {
                     0.
                 } else {
-                    self.gamma * self.target.q(next)[argmax(self.online.q(next))]
-                };
-            sample.error =
-                self.online.forward(&t.x, &mut sample.a, &mut sample.b)[t.action as usize] - y;
+                    discount * self.target.q(next)[argmax(self.online.q(next))]
+                }
+            } else {
+                let next: &[f32; 46] = t.next.as_slice().try_into().expect("schema");
+                t.reward
+                    + if t.terminal {
+                        0.
+                    } else {
+                        self.gamma * self.target.q(next)[argmax(self.online.q(next))]
+                    }
+            };
+            sample.q = self.online.forward(&t.x, &mut sample.a, &mut sample.b);
+            sample.error = sample.q[t.action as usize] - y;
         };
         #[cfg(feature = "parallel")]
         if let Some(pool) = &scratch.pool {
@@ -244,11 +361,32 @@ impl Learner {
             };
             let mut dq = [0.; 3];
             dq[act] = d;
+            if let (Some(expert), true) = (t.expert, self.expert_weight > 0.) {
+                // DQfD: the expert action must beat every other action by MARGIN.
+                let e = expert as usize;
+                let rival = (0..3)
+                    .filter(|a| *a != e)
+                    .max_by(|a, b| sample.q[*a].total_cmp(&sample.q[*b]))
+                    .unwrap_or(e);
+                let violation = sample.q[rival] + MARGIN - sample.q[e];
+                if violation > 0. {
+                    dq[e] -= self.expert_weight;
+                    dq[rival] += self.expert_weight;
+                    loss += self.expert_weight * violation;
+                }
+            }
             self.online.backward(&t.x, &sample.a, &sample.b, dq, grad);
         }
-        self.online.apply_gradient(grad, batch, self.rate);
+        match &mut self.adam {
+            Some(state) => self.online.apply_adam(grad, batch, self.rate, state),
+            None => self.online.apply_gradient(grad, batch, self.rate),
+        }
         self.updates += 1;
-        if self.updates.is_multiple_of(100) {
+        if self.tau > 0. {
+            for (t, o) in self.target.weights.iter_mut().zip(&self.online.weights) {
+                *t += self.tau * (*o - *t);
+            }
+        } else if self.updates.is_multiple_of(100) {
             self.target = self.online.clone()
         }
         loss / batch as f32
@@ -342,4 +480,83 @@ fn parity() {
     assert_eq!(n.q(&[0.25; 46]), loaded.q(&[0.25; 46]));
     assert!(import(&artifact, "other").is_none());
     assert!(import(&artifact.replace("neutral", "rest"), "test").is_none())
+}
+
+#[cfg(test)]
+mod learner_tests {
+    use super::*;
+    fn step(i: usize, reward: f32, terminal: bool, truncated: bool) -> Transition {
+        let mut x = vec![0.; 46];
+        x[0] = i as f32 / 100.;
+        let mut next = x.clone();
+        next[0] += 0.01;
+        Transition {
+            x,
+            next,
+            action: Action::Neutral,
+            reward,
+            terminal,
+            truncated,
+            expert: None,
+        }
+    }
+    #[test]
+    fn n_step_chains_but_never_crosses_boundaries() {
+        let mut l = Learner::new(&mut Seed(1));
+        l.nstep = 4;
+        l.gamma = 0.5;
+        // Slots 0..=2 are one episode that fails at slot 2; slot 3 starts another.
+        let replay: Vec<_> = (0..6).map(|i| step(i, 1., i == 2, i == 4)).collect();
+        let (ret, last, discount, terminal) = l.n_step(&replay, 0, 0);
+        assert_eq!((last, terminal), (2, true));
+        assert!((ret - (1. + 0.5 + 0.25)).abs() < 1e-6 && discount == 0.125);
+        // Truncation stops the chain but still bootstraps from that transition.
+        let (ret, last, discount, terminal) = l.n_step(&replay, 3, 0);
+        assert_eq!((last, terminal), (4, false));
+        assert!((ret - 1.5).abs() < 1e-6 && discount == 0.25);
+        // The newest transition has no successor yet: slot 5 with head at 0.
+        let (_, last, discount, terminal) = l.n_step(&replay, 5, 0);
+        assert_eq!((last, terminal, discount), (5, false, 0.5));
+        // A wrapped ring: head 4 means slot 3 is the newest and slot 4 the oldest.
+        let (_, last, _, _) = l.n_step(&replay, 2, 4);
+        assert_eq!(last, 2);
+    }
+    #[test]
+    fn adam_fits_a_fixed_reward_and_margin_loss_orders_actions() {
+        let mut seed = Seed(5);
+        let mut l = Learner::new(&mut seed);
+        l.adam = Some(Adam::default());
+        l.tau = 0.01;
+        l.expert_weight = 1.;
+        l.rate = 0.002;
+        let replay: Vec<_> = (0..64)
+            .map(|i| {
+                let mut t = step(i, 0.5, true, false);
+                t.expert = Some(Action::Right);
+                t
+            })
+            .collect();
+        let mut scratch = Batch::default();
+        let first = l.optimize_batch(&replay, 32, &mut seed, &mut scratch);
+        for _ in 0..400 {
+            l.optimize_batch(&replay, 32, &mut seed, &mut scratch);
+        }
+        let last = l.optimize_batch(&replay, 32, &mut seed, &mut scratch);
+        assert!(last < first * 0.1, "loss {first} -> {last}");
+        assert_eq!(l.adam.as_ref().unwrap().steps(), 402);
+        let q = l.online.q(&[0.; 46].map(|_: f32| 0.));
+        assert_eq!(argmax(q), Action::Right as usize, "{q:?}");
+        assert!(l.online.valid() && l.target.valid());
+    }
+    #[test]
+    fn legacy_learner_json_loads_with_the_original_defaults() {
+        let l = Learner::new(&mut Seed(3));
+        let mut v = serde_json::to_value(&l).unwrap();
+        for key in ["tau", "expert_weight", "nstep", "adam"] {
+            v.as_object_mut().unwrap().remove(key);
+        }
+        let loaded: Learner = serde_json::from_value(v).unwrap();
+        assert!(!loaded.extended());
+        assert_eq!((loaded.rate, loaded.gamma), (0.001, 0.99));
+    }
 }

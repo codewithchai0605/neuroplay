@@ -6,6 +6,9 @@ pub use landing::{guided_action, guided_with_tiles};
 fn is_zero(v: &u32) -> bool {
     *v == 0
 }
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 /// Optional practice course. Tile hints go to the planner, never the 46-input model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tile {
@@ -169,6 +172,8 @@ fn sweep(p: Body, b: Body, dt: f32) -> Option<(f32, Face)> {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Env {
+    #[serde(default, skip_serializing_if = "is_false")]
+    challenge: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub course: Option<Course>,
     pub width: f32,
@@ -211,12 +216,22 @@ impl Env {
         Self::with_course(profile, physics, seed, false)
     }
     pub fn with_course(profile: &Profile, physics: Physics, seed: u64, varied: bool) -> Self {
+        Self::with_challenge(profile, physics, seed, varied, false)
+    }
+    pub fn with_challenge(
+        profile: &Profile,
+        physics: Physics,
+        seed: u64,
+        varied: bool,
+        challenge: bool,
+    ) -> Self {
         let [_, _, w, h] = profile.viewport;
         let (w, h) = (w as f32, h as f32);
         let floor = Body::new(w * 0.35, h * 0.85, w * 0.3, 18.);
         let mut p = Body::new(w * 0.48, floor.y - 54., 48., 54.);
         p.vy = physics.bounce;
         let mut e = Self {
+            challenge,
             course: varied.then(Course::default),
             width: w,
             height: h,
@@ -237,6 +252,9 @@ impl Env {
         e.populate();
         e
     }
+    pub fn challenge(&self) -> bool {
+        self.challenge
+    }
     fn populate(&mut self) {
         while self.platforms.last().unwrap().y > self.camera - self.height * 0.2 {
             let b = *self.platforms.last().unwrap();
@@ -246,8 +264,22 @@ impl Env {
                 + (self.physics.bounce.powi(2) - 2. * self.physics.gravity * gap).sqrt())
                 / self.physics.gravity;
             let w = (self.width * 0.20).max(1.);
-            let x = (b.x + (self.rng.unit() * 2. - 1.) * self.physics.speed * time * 0.55)
-                .clamp(0., self.width - w);
+            let draw = self.rng.unit() * 2. - 1.;
+            let mut fraction = draw * 0.55;
+            if self.challenge && draw.abs() > 0.45 {
+                // Use up to 88% of the available flight time for the sideways jump.
+                // Reverse a long offset toward the board if the intended side has less room.
+                fraction = draw.signum() * (0.63 + 0.25 * draw.abs());
+                let offset = fraction * self.physics.speed * time;
+                let limit = self.width - w;
+                if !(0. ..=limit).contains(&(b.x + offset))
+                    && ((b.x + offset).clamp(0., limit) - b.x).abs()
+                        < ((b.x - offset).clamp(0., limit) - b.x).abs()
+                {
+                    fraction = -fraction;
+                }
+            }
+            let x = (b.x + fraction * self.physics.speed * time).clamp(0., self.width - w);
             let mut platform = Body::new(x, b.y - gap, w, 20.);
             if self.course.is_some() {
                 // Approximate frequencies for domain variation, not game drop rates.
@@ -267,14 +299,26 @@ impl Env {
                 }
             }
             self.platforms.push(platform);
-            if self.physics.enemy_frequency > 0
-                && self
-                    .rng
-                    .draw()
-                    .is_multiple_of(self.physics.enemy_frequency as u64)
-            {
+            let frequency = self.physics.enemy_frequency;
+            let frequency = if self.challenge && frequency > 0 {
+                frequency.div_ceil(2)
+            } else {
+                frequency
+            };
+            if frequency > 0 && self.rng.draw().is_multiple_of(u64::from(frequency)) {
+                let enemy_x = if self.challenge {
+                    // Put the enemy over the approach side, leaving the other
+                    // end of the platform clear for the next bounce.
+                    if x > b.x {
+                        x - 26.
+                    } else {
+                        x + w - 26.
+                    }
+                } else {
+                    x + w + 60.
+                };
                 self.enemies.push(Body::new(
-                    (x + w + 60.).clamp(0., (self.width - 52.).max(0.)),
+                    enemy_x.clamp(0., (self.width - 52.).max(0.)),
                     platform.y - 60.,
                     52.,
                     38.,
@@ -538,6 +582,30 @@ impl Env {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn challenge_extends_horizontal_gaps_without_changing_tile_heights() {
+        let profile = Profile::recording();
+        let physics = Physics {
+            enemy_frequency: 0,
+            ..Physics::default()
+        };
+        let mut widest = [0.0f32; 2];
+        for seed in 0..32 {
+            let standard = Env::new(&profile, physics.clone(), seed);
+            let challenge = Env::with_challenge(&profile, physics.clone(), seed, false, true);
+            assert_eq!(standard.platforms.len(), challenge.platforms.len());
+            for (a, b) in standard.platforms.iter().zip(&challenge.platforms) {
+                assert_eq!(a.y, b.y);
+                assert!(b.x >= 0. && b.x + b.w <= challenge.width);
+            }
+            for (env, edge) in [standard, challenge].iter().zip(&mut widest) {
+                for pair in env.platforms.windows(2) {
+                    *edge = edge.max((pair[1].x - pair[0].x).abs());
+                }
+            }
+        }
+        assert!(widest[1] > widest[0] * 1.4, "{widest:?}");
+    }
     use super::*;
     fn fixture() -> Env {
         let mut e = Env::new(

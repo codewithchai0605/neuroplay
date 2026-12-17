@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import colab
 
-BINARY = ROOT / "target/release" / ("neuro-trainer.exe" if os.name == "nt" else "neuro-trainer")
+TARGET = Path(os.getenv("CARGO_TARGET_DIR", ROOT / "target")).resolve()
+BINARY = TARGET / "release" / ("neuro-trainer.exe" if os.name == "nt" else "neuro-trainer")
 
 
 class ColabTests(unittest.TestCase):
@@ -81,6 +82,27 @@ class ColabTests(unittest.TestCase):
         (best / "complete.json").unlink()
         after = self.train(steps=1)
         self.assertIn(stamp, [colab.digest(e[1]) for e in after.valid[after.best]])
+
+    def test_challenge_preset_resumes_adam_and_rejects_mismatched_settings(self):
+        settings = dict(varied=True, challenge=True, preset="improved")
+        self.train(**settings, steps=2144)
+        with self.assertRaises(RuntimeError):
+            self.train(**{**settings, "preset": "gentle"})
+        with self.assertRaises(RuntimeError):
+            self.train(**{**settings, "challenge": False})
+        resumed = self.train(**settings, steps=64, workers=2)
+        reference = self.train(**settings, steps=2208, run_id="continuous")
+
+        def snapshot(store):
+            state = json.loads(store.current(store.latest).read_bytes())
+            return {k: state[k] for k in ("env", "net", "steps", "rng", "replay")}
+
+        state = snapshot(resumed)
+        self.assertEqual(state, snapshot(reference))
+        self.assertEqual(state["net"]["adam"]["t"], 52)
+        self.assertTrue(any(t["expert"] for t in state["replay"]))
+        self.assertTrue(list(colab.records(resumed.metrics))[-1]["evaluation_details"])
+        colab.export(BINARY, resumed.current(resumed.best), self.work / "challenge-policy.json")
 
     def test_manifest_and_transfer_failure(self):
         store = self.train()

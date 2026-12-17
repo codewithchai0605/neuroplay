@@ -61,10 +61,12 @@ def inspect(binary, source):
         [binary, "inspect", "--checkpoint", source], text=True))
 
 
-def compatible(info, run_id, seed, revision):
+def compatible(info, run_id, seed, revision, preset):
     p = info["progress"]
-    return (info["schema"] == 1 and info["recording_defaults"] and info["gentle_cpu"]
-            and p["identity"] == dict(algorithm="neuroplay-double-dqn-sgd-v1",
+    algorithm = {"gentle": "neuroplay-double-dqn-sgd-v1",
+                 "improved": "neuroplay-double-dqn-extended-v1"}[preset]
+    return (info["schema"] == 1 and info["recording_defaults"] and info.get(f"{preset}_cpu", False)
+            and p["identity"] == dict(algorithm=algorithm,
                                       dimensions=[46, 128, 64, 3], observation_schema=1,
                                       seed=seed, run_id=run_id, git_revision=revision))
 
@@ -75,8 +77,9 @@ def generation_name(info):
 
 class Store:
     """Check all state with Rust. Never read a path supplied by a manifest."""
-    def __init__(self, binary, run, local, seed, revision, varied=False):
-        self.varied = varied
+    def __init__(self, binary, run, local, seed, revision, varied=False,
+                 challenge=False, preset="gentle"):
+        self.varied, self.challenge, self.preset = varied, challenge, preset
         self.binary, self.run, self.local = binary, run, local
         self.seed, self.revision = seed, revision
         self.latest = run / "checkpoints"
@@ -90,9 +93,10 @@ class Store:
 
     def check(self, path):
         info = inspect(self.binary, path)
-        if info.get("varied", False) != self.varied:
-            raise ValueError("Course mode mismatch. Use the original VARIED setting.")
-        if not compatible(info, self.run.name, self.seed, self.revision):
+        if (info.get("varied", False) != self.varied
+                or info.get("challenge", False) != self.challenge):
+            raise ValueError("Course mode mismatch. Use the original VARIED and CHALLENGE settings.")
+        if not compatible(info, self.run.name, self.seed, self.revision, self.preset):
             raise ValueError("Run ID, seed, revision or trainer configuration mismatch")
         return info
 
@@ -198,8 +202,11 @@ def command(binary, local, cfg, session, source=None):
                 "eval_interval_seconds", "run_id", "git_revision"):
         if cfg[key] is not None:
             args += ["--" + key.replace("_", "-"), str(cfg[key])]
-    if cfg.get("varied") and not source:
-        args.append("--varied")
+    if not source:
+        args += ["--preset", cfg.get("preset", "gentle")]
+        for mode in ("varied", "challenge"):
+            if cfg.get(mode):
+                args.append(f"--{mode}")
     if cfg["unpaced"]:
         args.append("--unpaced")
     return args
@@ -253,12 +260,16 @@ def train(binary, runs, work, cfg):
     session = uuid.uuid4().hex
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", cfg["run_id"]):
         raise ValueError("Invalid run ID")
+    if cfg.get("preset", "gentle") not in ("gentle", "improved"):
+        raise ValueError("Unknown learner preset")
     run = runs / cfg["run_id"]
     run.mkdir(exist_ok=True, parents=True)
     if run.is_symlink():
         raise ValueError("Run must not be a symlink")
     with writer(run, session):
-        store = Store(binary, run, work / session, cfg["seed"], cfg["git_revision"], cfg.get("varied", False))
+        store = Store(binary, run, work / session, cfg["seed"], cfg["git_revision"],
+                      varied=cfg.get("varied", False), challenge=cfg.get("challenge", False),
+                      preset=cfg.get("preset", "gentle"))
         source = store.restore(cfg["resume"])
         print("Session", session, cfg, "Restoring" if source else "Fresh run", source, flush=True)
         write_json(run / f"session-{session}.json", dict(config=cfg, resumed_from=source.name if source else None))

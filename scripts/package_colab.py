@@ -14,7 +14,7 @@ OUTPUT = ROOT / "notebooks/build/NeuroPlay-0.5-Colab.ipynb"
 
 def snapshot():
     files = [ROOT / name for name in (
-        "Cargo.toml", "Cargo.lock", "scripts/colab.py", "configs/gentle.json",
+        "Cargo.toml", "Cargo.lock", "scripts/colab.py", "configs/gentle.json", "configs/improved.json",
         "configs/recording.json", "configs/annotations.json")]
     files.extend([NOTEBOOK, *(ROOT / "crates").glob("*/Cargo.toml")])
     files.extend((ROOT / "crates").glob("*/src/*.rs"))
@@ -50,12 +50,12 @@ Only open trusted copies. Colab can stop without warning. Work after the latest 
 To continue, use this same notebook, run ID, course and seed. Use one active session per run.""")
     update("configuration", """## 1 | Configure the run
 
-The experimental varied course is enabled by default. Keep your old checkpoints in a separate run.
+The challenge course and improved CPU preset are enabled by default. Use a fresh run ID for this experiment.
 An optional 4,096-step limit is useful for a quick check. Set MAX_STEPS to None for the four-hour session.""")
     config = "".join(cells["configuration-code"]["source"])
     config = config[config.index("DRIVE_DIR = "):]
     config = config[:config.index("from urllib.parse")] + "\n" + config[config.index('if not re.fullmatch(r"[A-Za-z0-9]'):]
-    update("configuration-code", config.replace("VARIED, PRIVATE_GITHUB, ", "VARIED, "))
+    update("configuration-code", config.replace("PRIVATE_GITHUB, ", ""))
     update("repository", """## 4 | Verify and unpack the included Rust project
 
 This cell contains compressed source files. Their SHA-256 digest identifies this version for checkpoint compatibility.
